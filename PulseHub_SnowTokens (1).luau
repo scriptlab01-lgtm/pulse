@@ -24613,7 +24613,7 @@ function FarmRuntime.controls(context, api)
 			Default = math.clamp(tonumber(settings[option[2]]) or option[5], option[3], option[4]),
 			Callback = function(value) settings[option[2]] = value end})
 	end
-	section:Toggle({Text = "Auto Farm", Default = api.getEnabled(), NoSave = true, Callback = api.setEnabled})
+	section:Toggle({Text = "Auto Farm", Default = api.getEnabled(), Callback = api.setEnabled})
 	section:Toggle({Text = "Server Hop if No Coins", Default = api.getIdleHop(), NoSave = true, Callback = api.setIdleHop})
 	section:Slider({Text = "No Collection Timeout (minutes)", Min = 1, Max = 30, Decimals = 0,
 		Default = api.getIdleMinutes(), NoSave = true, Callback = api.setIdleMinutes})
