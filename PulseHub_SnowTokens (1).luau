@@ -1069,7 +1069,8 @@ function PulseTab.create(environment, hub, name, icon, context)
 			nova.Theme.bind(card, "BackgroundColor3", "Surface2")
 			nova.Theme.bind(stroke, "Color", "Glass")
 			nova.Theme.bind(label, "TextColor3", "Muted")
-			if hub.Slate and hub.Slate.Theme then hub.Slate.Theme.bind(value, "TextColor3", options.Tone or "Accent") end
+			-- Keep stat values high-contrast; Slate theme Tone colors can be too dim on cards.
+			value.TextColor3 = options.ValueColor or Color3.fromRGB(255, 255, 255)
 			environment.pcall(function() translator.bind(label, options.Name) end)
 			return {card = card, big = value, name = label, Set = function(_, nextValue) value.Text = tostring(nextValue) end}
 		end
@@ -24276,7 +24277,7 @@ function FarmRuntime.Webhook.duration(value)
 end
 
 function FarmRuntime.Webhook.load(context)
-	local settings = {url = "", on = false, every = 5, kick = true, full = true, remember = false}
+	local settings = {url = "", disconnectUrl = "", on = false, every = 5, kick = true, full = true, remember = false}
 	pcall(function()
 		local environment = context.environment
 		if not environment.isfile or not environment.isfile("PulseHub/mm2_discord_notifier.json") then return end
@@ -24285,6 +24286,8 @@ function FarmRuntime.Webhook.load(context)
 		settings.remember = data.remember == true
 		settings.url = settings.remember and OfflineRequests.webhookAddress(data.url) or ""
 		settings.url = settings.url or ""
+		-- The optional disconnect URL is an explicit notifier setting; load it from the device config.
+		settings.disconnectUrl = OfflineRequests.webhookAddress(data.disconnectUrl) or ""
 		settings.on = data.on == true and settings.url ~= ""
 		settings.every = math.clamp(FarmRuntime.Webhook.finite(data.every) or 5, 1, 60)
 		settings.kick, settings.full = data.kick ~= false, data.full ~= false
@@ -24297,7 +24300,8 @@ function FarmRuntime.Webhook.save(state)
 	local ok = pcall(function()
 		if environment.isfolder and environment.makefolder and not environment.isfolder("PulseHub") then environment.makefolder("PulseHub") end
 		environment.writefile("PulseHub/mm2_discord_notifier.json", state.context.http:JSONEncode({
-			url = cfg.remember and cfg.url or "", remember = cfg.remember, on = cfg.on, every = cfg.every, kick = cfg.kick, full = cfg.full}))
+			url = cfg.remember and cfg.url or "", disconnectUrl = cfg.disconnectUrl or "",
+			remember = cfg.remember, on = cfg.on, every = cfg.every, kick = cfg.kick, full = cfg.full}))
 	end)
 	state.saved = ok
 	return ok
@@ -24415,10 +24419,25 @@ function FarmRuntime.Webhook.message(code)
 end
 
 function FarmRuntime.Webhook.send(state, kind, reason)
-	if not state.monitor then return false, "Notifier is starting." end
-	local mapped = kind == "kick" and "disconnect" or kind == "report" and "heartbeat" or nil
-	if not mapped then return false, "Only progress and disconnect notifications are enabled." end
-	return FarmRuntime.Monitor.queue(state.monitor, mapped, reason), state.monitor.lastCode
+	if state.closed then return false, "Notifier is closed." end
+	if kind == "report" and not state.cfg.on then return false, "Enable Send Farm Stats first." end
+	if kind == "kick" and not state.cfg.kick then return false, "Disconnect alerts are disabled." end
+	if kind ~= "kick" and kind ~= "report" then return false, "Only progress and disconnect notifications are enabled." end
+	local url = kind == "kick" and (OfflineRequests.webhookAddress(state.cfg.disconnectUrl) or OfflineRequests.webhookAddress(state.cfg.url))
+		or OfflineRequests.webhookAddress(state.cfg.url)
+	if not url then return false, "Enter a valid Discord webhook URL." end
+	local now = state.context.environment.os.clock()
+	local key = kind
+	if state.pending[key] then return true end
+	local snapshot = FarmRuntime.Webhook.snapshot(state)
+	local embedKind = kind == "kick" and "kick" or "report"
+	local encoded, body = pcall(function()
+		return state.context.http:JSONEncode({embeds = {FarmRuntime.Webhook.embed(state, embedKind, reason, snapshot)}})
+	end)
+	if not encoded or type(body) ~= "string" then return false, "Could not encode report." end
+	state.pending[key] = {kind = key, url = url, body = body, epoch = state.epoch, tries = 0, session = snapshot.session}
+	state.lastCode = "Queued for direct Discord delivery."
+	return true, state.lastCode
 end
 
 function FarmRuntime.Webhook.post(state, job)
@@ -24454,14 +24473,16 @@ function FarmRuntime.Webhook.process(state)
 	for _, kind in ipairs({"kick", "test", "full", "report"}) do
 		local pending = state.pending[kind]
 		if pending then
-			if pending.epoch ~= state.epoch or pending.url ~= OfflineRequests.webhookAddress(state.cfg.url)
+			local expectedURL = kind == "kick" and (OfflineRequests.webhookAddress(state.cfg.disconnectUrl) or OfflineRequests.webhookAddress(state.cfg.url))
+				or OfflineRequests.webhookAddress(state.cfg.url)
+			if pending.epoch ~= state.epoch or pending.url ~= expectedURL
 				or kind ~= "test" and not state.cfg.on then state.pending[kind] = nil
 			else job = pending; break end
 		end
 	end
 	if not job then return end
-	if job.tries == 0 then
-		-- The queued snapshot keeps its bag values; the delta uses the latest acknowledged report.
+	if job.tries == 0 and not job.body then
+		-- Legacy test/full jobs are encoded here; direct progress and disconnect jobs are already encoded.
 		job.payload.embeds[1].fields[3].value = "+" .. FarmRuntime.Webhook.number(math.max(job.session - state.lastSess, 0))
 		local encoded, body = pcall(function() return state.context.http:JSONEncode(job.payload) end)
 		if not encoded or type(body) ~= "string" or #body > 32768 then
@@ -24500,8 +24521,7 @@ function FarmRuntime.Webhook.process(state)
 end
 
 function FarmRuntime.Webhook.onKick(state, reason)
-	if state.monitor and state.monitor.cfg.enabled then state.monitor.onKick(reason); return end
-	if not state.cfg.on or not state.cfg.kick then return end
+	if not state.cfg.kick then return end
 	local now = state.context.environment.os.clock()
 	if state.kickAt and now - state.kickAt < 60 then return end
 	local ok = FarmRuntime.Webhook.send(state, "kick", reason)
@@ -24513,7 +24533,13 @@ function FarmRuntime.Webhook.onBagFull(state)
 end
 
 function FarmRuntime.Webhook.step(state)
-	-- The automatic monitor owns delivery and scheduling.
+	local now = state.context.environment.os.clock()
+	if state.closed then return end
+	if state.cfg.on and OfflineRequests.webhookAddress(state.cfg.url) and now - (state.lastScheduled or 0) >= state.cfg.every * 60 then
+		state.lastScheduled = now
+		FarmRuntime.Webhook.send(state, "report")
+	end
+	FarmRuntime.Webhook.process(state)
 end
 
 function FarmRuntime.Webhook.controls(state, requestedSection)
@@ -24532,6 +24558,20 @@ function FarmRuntime.Webhook.controls(state, requestedSection)
 				state.epoch, state.pending = state.epoch + 1, {}
 				if previous ~= updated then state.blockedURL = nil end
 				if not state.blockedURL then state.lastCode = updated and "Ready. Enable Send Farm Stats." or "Enter a valid HTTPS webhook URL." end
+				FarmRuntime.Webhook.save(state)
+			end})
+	end)
+	pcall(function()
+		local native = section:LastSection()
+		if not native or not native.Input then return end
+		native:Input({Text = "Disconnect Alert Webhook (Optional)", Placeholder = "Blank = use main webhook",
+			Default = settings.disconnectUrl, Live = false, NoSave = true, Callback = function(value)
+				settings.disconnectUrl = type(value) == "string" and value:match("^%s*(.-)%s*$") or ""
+				if settings.disconnectUrl ~= "" and not OfflineRequests.webhookAddress(settings.disconnectUrl) then
+					settings.disconnectUrl = ""
+					state.lastCode = "Invalid disconnect webhook URL; using main webhook."
+				end
+				state.epoch, state.pending = state.epoch + 1, {}
 				FarmRuntime.Webhook.save(state)
 			end})
 	end)
@@ -24559,13 +24599,7 @@ function FarmRuntime.Webhook.controls(state, requestedSection)
 	end
 	section:Button({Text = "Notifier Status", Callback = function()
 		environment.task.spawn(function()
-			local monitor = state.monitor
-			if not monitor then return end
-			if monitor.id then
-				local code, data = FarmRuntime.Monitor.request(monitor, "/v2/status", {id = monitor.id})
-				if code == 200 and data.ok then monitor.lastCode = tostring(data.lastDelivery) .. " | Pending: " .. tostring(data.pending) end
-			end
-			FarmRuntime.Webhook.notify(state, monitor.lastCode, monitor.started == true)
+			FarmRuntime.Webhook.notify(state, state.lastCode or "Direct Discord webhook mode.", state.lastCode and state.lastCode:find("Sent", 1, true) ~= nil)
 		end)
 	end})
 end
@@ -24587,11 +24621,13 @@ function FarmRuntime.Webhook.install(context)
 			pcall(FarmRuntime.Webhook.step, state)
 		end
 	end)
-	FarmRuntime.Monitor.install(context, state)
+	-- Direct Discord mode: do not install the Cloudflare registration/heartbeat monitor.
+	-- Disconnect notifications are queued locally and delivered by the notifier worker.
+	state.monitor = nil
 	FarmRuntime.Webhook.controls(state)
 	return state, function()
 		state.closed, state.pending = true, {}; state.epoch = state.epoch + 1
-		if state.monitor then state.monitor.closed = true; state.monitor.epoch = state.monitor.epoch + 1 end
+		state.monitor = nil
 	end
 end
 
@@ -24602,7 +24638,7 @@ function FarmRuntime.controls(context, api)
 	local cards = {}
 	for _, options in {{"Session", "Accent", "timer"}, {"Coins / day", "Warning", "coins"},
 		{"Total", "Info", "wallet"}, {"Status", "Success", "activity"}} do
-		pcall(function() cards[options[1]] = grid:Card({Name = options[1], Value = "-", Tone = options[2], Icon = options[3]}) end)
+		pcall(function() cards[options[1]] = grid:Card({Name = options[1], Value = "-", Tone = options[2], ValueColor = Color3.fromRGB(255, 255, 255), Icon = options[3]}) end)
 	end
 	section:Header("Farm")
 	section:Dropdown({Text = "Farm Method", Options = {{code = "Under Map", label = "Under Map"},
